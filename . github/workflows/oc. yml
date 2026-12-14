@@ -1,0 +1,178 @@
+name: Build kernel (safe CPU + GPU overclock)
+
+# Save as .github/workflows/kernel-oc.yml in your kernel source repo.
+# Run from the Actions tab -> "Build kernel (safe CPU + GPU overclock)" -> Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Defconfig name (in arch/arm64/configs)"
+        default: "ussi_arm64_defconfig"
+      cpu_mhz:
+        description: "New max CPU frequency in MHz (0 = leave CPU alone; max = stock + 200)"
+        default: "1900"
+      gpu_boost_mhz:
+        description: "MHz added to the GPU top frequency (0 = leave GPU alone; max 150)"
+        default: "100"
+      volt_step_uv:
+        description: "Extra voltage in microvolts for the new top steps (25000 = 25 mV, max 50000)"
+        default: "25000"
+      dts_filter:
+        description: "Only edit device tree files whose name contains this"
+        default: "9230"
+      apply_oc:
+        description: "Apply the overclock (false = build stock for comparison)"
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm bc bison flex libssl-dev \
+            libelf-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio zip python3
+
+      - name: Safety checks
+        env:
+          CPU_MHZ: ${{ inputs.cpu_mhz }}
+          GPU_BOOST_MHZ: ${{ inputs.gpu_boost_mhz }}
+          VOLT_STEP_UV: ${{ inputs.volt_step_uv }}
+        run: |
+          if [ "$CPU_MHZ" -gt 2000 ]; then
+            echo "Refusing: CPU $CPU_MHZ MHz is above the 2000 MHz safety cap."; exit 1
+          fi
+          if [ "$GPU_BOOST_MHZ" -gt 150 ]; then
+            echo "Refusing: GPU boost above +150 MHz."; exit 1
+          fi
+          if [ "$VOLT_STEP_UV" -gt 50000 ]; then
+            echo "Refusing: voltage step above 50 mV."; exit 1
+          fi
+
+      - name: Apply conservative CPU and GPU overclock to OPP tables
+        if: ${{ inputs.apply_oc }}
+        env:
+          CPU_MHZ: ${{ inputs.cpu_mhz }}
+          GPU_BOOST_MHZ: ${{ inputs.gpu_boost_mhz }}
+          VOLT_STEP_UV: ${{ inputs.volt_step_uv }}
+          DTS_FILTER: ${{ inputs.dts_filter }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          cpu_target = int(os.environ["CPU_MHZ"]) * 1_000_000
+          gpu_boost = int(os.environ["GPU_BOOST_MHZ"]) * 1_000_000
+          step = int(os.environ["VOLT_STEP_UV"])
+          flt = os.environ["DTS_FILTER"]
+
+          CPU_MAX_OVER = 200_000_000
+          GPU_MAX_OVER = 150_000_000
+          CPU_RANGE = (1_500_000_000, 2_000_000_000)   # only touch CPU-range tables
+          GPU_RANGE = (300_000_000, 1_100_000_000)     # only touch GPU-range tables
+
+          block_re = re.compile(r'opp-(\d+)\s*\{[^{}]*\}\s*;')
+          hz_re = re.compile(r'(opp-hz\s*=\s*/bits/\s*64\s*<\s*)(\d+)(\s*>)')
+          uv_re = re.compile(r'(opp-microvolt\s*=\s*<)([^>]*)(>)')
+
+          def bump_uv(m):
+              nums = [str(int(n) + step) for n in m.group(2).split()]
+              return m.group(1) + " ".join(nums) + m.group(3)
+
+          def hz_of(m):
+              h = hz_re.search(m.group(0))
+              return int(h.group(2)) if h else 0
+
+          def header_of(text, start):
+              i = text.rfind('{', 0, start)
+              if i < 0:
+                  return ""
+              lines = text[max(0, i - 160):i].splitlines()
+              return (lines[-1] if lines else "").lower()
+
+          changed = 0
+          for root, _, files in os.walk("arch/arm64/boot/dts"):
+              for name in files:
+                  if not name.endswith((".dts", ".dtsi")):
+                      continue
+                  if flt not in name and not re.search(r'gpu|mali', name, re.I):
+                      continue
+                  path = os.path.join(root, name)
+                  text = open(path, encoding="utf-8", errors="ignore").read()
+                  matches = list(block_re.finditer(text))
+                  if not matches:
+                      continue
+
+                  groups, cur = [], [matches[0]]
+                  for prev, m in zip(matches, matches[1:]):
+                      if text[prev.end():m.start()].strip() == "":
+                          cur.append(m)
+                      else:
+                          groups.append(cur); cur = [m]
+                  groups.append(cur)
+
+                  edits = []
+                  for g in groups:
+                      top = max(g, key=hz_of)
+                      top_hz = hz_of(top)
+                      is_gpu = bool(re.search(r'gpu|mali', header_of(text, g[0].start())))
+
+                      if is_gpu:
+                          if gpu_boost <= 0 or not (GPU_RANGE[0] <= top_hz <= GPU_RANGE[1]):
+                              continue
+                          new_hz, label = top_hz + gpu_boost, "GPU"
+                          if new_hz > top_hz + GPU_MAX_OVER:
+                              sys.exit("ERROR: GPU boost too large")
+                      else:
+                          if cpu_target <= 0 or not (CPU_RANGE[0] <= top_hz <= CPU_RANGE[1]):
+                              continue
+                          if cpu_target <= top_hz:
+                              continue
+                          new_hz, label = cpu_target, "CPU"
+                          if new_hz > top_hz + CPU_MAX_OVER:
+                              sys.exit(f"ERROR: CPU {new_hz//1_000_000} MHz is more than 200 MHz "
+                                       f"above stock {top_hz//1_000_000} MHz in {path}")
+
+                      clone = top.group(0)
+                      clone = re.sub(r'opp-\d+', f'opp-{new_hz}', clone, count=1)
+                      clone = hz_re.sub(lambda m: m.group(1) + str(new_hz) + m.group(3), clone)
+                      clone = uv_re.sub(bump_uv, clone)
+                      edits.append((top.end(), "\n\t\t" + clone))
+                      print(f"{label} {path}: {top_hz//1_000_000} -> {new_hz//1_000_000} MHz (+{step//1000} mV)")
+
+                  for pos, snippet in sorted(edits, reverse=True):
+                      text = text[:pos] + snippet + text[pos:]
+                      changed += 1
+                  if edits:
+                      open(path, "w", encoding="utf-8").write(text)
+
+          if changed == 0:
+              sys.exit("No OPP table was changed. Check dts_filter / table format; the "
+                       "frequencies may be set in a DVFS node instead (common for the Unisoc GPU).")
+          PY
+          git --no-pager diff --stat
+          git --no-pager diff > oc.patch || true
+
+      - name: Build
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+        run: |
+          export ARCH=arm64
+          make O=out LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- "$DEFCONFIG"
+          make O=out LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- -j"$(nproc)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-oc
+          path: |
+            out/arch/arm64/boot/Image*
+            out/arch/arm64/boot/dts/**/*.dtb
+            oc.patch
+          if-no-files-found: warn
