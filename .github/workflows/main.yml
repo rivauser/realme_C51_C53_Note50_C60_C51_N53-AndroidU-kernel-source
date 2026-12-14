@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       defconfig:
-        description: "Defconfig name (in arch/arm64/configs)"
-        default: "ussi_arm64_defconfig"
+        description: "Defconfig file name in arch/arm64/configs (auto = pick the only *9230* one, or list candidates)"
+        default: "auto"
       cpu_mhz:
         description: "New max CPU frequency in MHz (0 = leave CPU alone; max = stock + 200)"
         default: "1900"
@@ -180,9 +180,39 @@ jobs:
           git --no-pager diff --stat || true
           git --no-pager diff > oc.patch || true
 
+      - name: Fix Windows line endings in Kconfig files
+        run: |
+          find . -name 'Kconfig*' -type f -exec sed -i 's/\r$//' {} +
+
+      - name: Pick defconfig
+        id: cfg
+        env:
+          DEFCONFIG_INPUT: ${{ inputs.defconfig }}
+        run: |
+          cd arch/arm64/configs
+          echo "== all defconfigs that look related =="
+          ls | grep -i -E "9230|hulk|c51|ussi|ums|sprd" || ls
+          DEF="$DEFCONFIG_INPUT"
+          if [ "$DEF" = "auto" ]; then
+            CAND="$(ls | grep -i 9230 || true)"
+            if [ "$(echo "$CAND" | grep -c .)" = "1" ]; then
+              DEF="$CAND"
+            else
+              echo "Could not pick one automatically."
+              echo "Re-run the workflow with 'defconfig' set to one name from the list above."
+              exit 1
+            fi
+          fi
+          if [ ! -f "$DEF" ]; then
+            echo "Defconfig '$DEF' does not exist. Pick a name from the list above."
+            exit 1
+          fi
+          echo "Using $DEF"
+          echo "name=$DEF" >> "$GITHUB_OUTPUT"
+
       - name: Build
         env:
-          DEFCONFIG: ${{ inputs.defconfig }}
+          DEFCONFIG: ${{ steps.cfg.outputs.name }}
         run: |
           export ARCH=arm64
           make O=out LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- \
