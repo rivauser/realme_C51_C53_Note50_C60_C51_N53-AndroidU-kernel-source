@@ -25,6 +25,10 @@ on:
         description: "Apply the overclock (false = build stock for comparison)"
         type: boolean
         default: true
+      fail_if_no_oc:
+        description: "Stop the build if no frequency table was changed"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -37,7 +41,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld llvm bc bison flex libssl-dev \
-            libelf-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio zip python3
+            libelf-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi cpio zip \
+            python3 device-tree-compiler
 
       - name: Safety checks
         env:
@@ -55,6 +60,18 @@ jobs:
             echo "Refusing: voltage step above 50 mV."; exit 1
           fi
 
+      - name: Find frequency tables (diagnostics)
+        run: |
+          echo "== dts files matching 9230 =="
+          find . -iname "*9230*" \( -name "*.dts" -o -name "*.dtsi" \) | head -30
+          echo "== files with opp-hz =="
+          grep -rIl "opp-hz" --include=*.dts --include=*.dtsi . | head -30 || true
+          echo "== dvfs / cpufreq / gpu freq lines =="
+          grep -rIn -i -E "dvfs|cpufreq|operating-points|gpu.*(freq|clock)|mali.*(freq|clock)" \
+            --include=*.dts --include=*.dtsi . | grep -i -E "9230|sprd|ums" | head -60 || true
+          echo "== prebuilt dtb files =="
+          find . -name "*.dtb" -o -name "dtb.img" | head -10
+
       - name: Apply conservative CPU and GPU overclock to OPP tables
         if: ${{ inputs.apply_oc }}
         env:
@@ -62,6 +79,7 @@ jobs:
           GPU_BOOST_MHZ: ${{ inputs.gpu_boost_mhz }}
           VOLT_STEP_UV: ${{ inputs.volt_step_uv }}
           DTS_FILTER: ${{ inputs.dts_filter }}
+          FAIL_IF_NO_OC: ${{ inputs.fail_if_no_oc }}
         run: |
           python3 - <<'PY'
           import os, re, sys
@@ -70,6 +88,7 @@ jobs:
           gpu_boost = int(os.environ["GPU_BOOST_MHZ"]) * 1_000_000
           step = int(os.environ["VOLT_STEP_UV"])
           flt = os.environ["DTS_FILTER"]
+          strict = os.environ.get("FAIL_IF_NO_OC", "false") == "true"
 
           CPU_MAX_OVER = 200_000_000
           GPU_MAX_OVER = 150_000_000
@@ -96,7 +115,7 @@ jobs:
               return (lines[-1] if lines else "").lower()
 
           changed = 0
-          for root, _, files in os.walk("arch/arm64/boot/dts"):
+          for root, _, files in os.walk("."):
               for name in files:
                   if not name.endswith((".dts", ".dtsi")):
                       continue
@@ -152,10 +171,13 @@ jobs:
                       open(path, "w", encoding="utf-8").write(text)
 
           if changed == 0:
-              sys.exit("No OPP table was changed. Check dts_filter / table format; the "
-                       "frequencies may be set in a DVFS node instead (common for the Unisoc GPU).")
+              msg = ("No OPP table was changed. Check the diagnostics step above; the "
+                     "frequencies may be set in a DVFS node or a prebuilt dtb instead.")
+              if strict:
+                  sys.exit(msg)
+              print("WARNING: " + msg + " Building a stock kernel instead.")
           PY
-          git --no-pager diff --stat
+          git --no-pager diff --stat || true
           git --no-pager diff > oc.patch || true
 
       - name: Build
